@@ -62,8 +62,9 @@
       <div class="main">職員カードを<br><strong>QRコードリーダー</strong>にかざしてください</div>
       <div class="sub2">名前が出たら「出勤」か「退勤」を押します</div>
     </div>
-    <p class="forgot">カードを忘れたときは、<strong>紙の出勤簿に押印</strong>し、所属長に出勤・退勤の時刻を伝えてください</p>
-    <!-- 職員番号とPINでの打刻・PINの登録は、2026-10-27に画面から外した（カードを忘れた日は紙で対応）。仕組みは残してあり、下の style="display:none" を外せば戻せる -->
+    <p class="forgot">カードを忘れたときは、あとで<strong>勤怠ページから申請</strong>してください</p>
+    <!-- 2026-12-16：紙の出勤簿はR8.12月分で終了。カードを忘れた日・打ち忘れは、本人が勤怠ページ（mypage.html）から申請する（決定事項 #24） -->
+    <!-- 職員番号とPINでの打刻・PINの登録は、2026-10-27に画面から外した。仕組みは残してあり、下の style="display:none" を外せば戻せる -->
     <div class="others" style="display:none">
       <button id="k-open" class="b-sub">職員番号とPINで打刻</button>
       <button id="k-signup-open" class="b-sub">PINの登録</button>
@@ -254,24 +255,72 @@
   // ---------------------------------------------------------------- 職員カード（QRコードリーダー）
   // リーダーは、読み取った文字をキーボードと同じように素早く送ってくる（最後に Enter）。
   // 入力欄に文字を入れている最中（職員番号・PINなど）は、カードの読み取りとして扱わない
+  // 2026-12-16 修正（別の人の名前が出た件・点検報告15の10章 修正1〜3）：
+  //  ・新しい読み取りが始まった瞬間に、前の人の名前とボタンの画面を消す（修正1）
+  //  ・途中で切れた読み取りは黙って捨てず、赤で「読み取れませんでした」を出す（修正2）
+  //  ・文字を捨てるまでの間を0.12秒→1秒、読み終わりの判定を0.2秒→0.5秒に延ばし、「K1.」から始まる部分だけを使う（修正3）
+  const CARD_GAP_MS = 1000, CARD_END_MS = 500;
+  const CARD_SHOW_MS = 15000;   // 修正6：名前とボタンを出しておく時間（30秒→15秒）
   let cardBuf = '', cardLast = 0, cardTimer = null, popTimer = null;
   document.addEventListener('keydown', e => {
     const tag = (document.activeElement && document.activeElement.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     const now = Date.now();
-    if (now - cardLast > 120) cardBuf = '';
+    if (now - cardLast > CARD_GAP_MS) cardBuf = '';
     cardLast = now;
     clearTimeout(cardTimer);
     if (e.key === 'Enter') {
       e.preventDefault();
-      if (cardBuf.length >= 8) cardScan(cardBuf);
+      const s = cardBuf;
       cardBuf = '';
+      if (s) cardEnd(s);
       return;
     }
-    if (e.key.length === 1) cardBuf += e.key;
+    if (e.key.length === 1) {
+      if (!cardBuf) cardStart();
+      cardBuf += e.key;
+    }
     // Enter を送らない設定のリーダー向け：入力が途切れたら読み取り終わりとみなす
-    cardTimer = setTimeout(() => { if (/K1[.．。]/i.test(cardBuf.normalize('NFKC'))) cardScan(cardBuf); cardBuf = ''; }, 200);
+    cardTimer = setTimeout(() => { const s = cardBuf; cardBuf = ''; if (s) cardEnd(s); }, CARD_END_MS);
   });
+
+  // 新しい読み取りが始まった：前の人の画面を消し、前の人の分の返事（遅れて届くもの）を使わないようにする
+  function cardStart() {
+    scanSeq++;
+    closeCardPop();
+  }
+
+  // リーダーが「Alt＋数字キー」で送る設定のとき、数字だけが届く。3桁（または4桁）ずつ文字に戻してみる（Card.gs と同じ処理）
+  function decodeAltCodes(s) {
+    const t = String(s).replace(/\s+/g, '');
+    if (!/^\d+$/.test(t) || /K1\./i.test(s)) return s;
+    for (const w of [3, 4]) {
+      if (t.length % w) continue;
+      let out = '';
+      for (let i = 0; i < t.length; i += w) {
+        const n = Number(t.slice(i, i + w));
+        if (n < 32 || n > 126) { out = ''; break; }
+        out += String.fromCharCode(n);
+      }
+      if (/K1\./i.test(out)) return out;
+    }
+    return s;
+  }
+
+  // 読み終わり：「K1.番号.版.署名」の部分だけを取り出して使う。取り出せなければ、赤でかざし直しを頼む
+  function cardEnd(raw) {
+    const s = decodeAltCodes(String(raw).normalize('NFKC')).replace(/[。｡．]/g, '.');
+    const all = s.match(/K1\.\d+\.\d+\.[0-9a-f]{12}/gi) || [];
+    const nos = new Set(all.map(cardNoLocal));
+    if (all.length && nos.size === 1) return cardScan(all[all.length - 1]);
+    const shown = esc(String(raw).replace(/[\x00-\x1f]/g, '?').slice(0, 40));
+    // 2枚分が混ざった・途中で切れた（カードの一部らしい文字だけ）→ 読み取れませんでした
+    if (all.length || /K1/i.test(s) || raw.length < 8 || /^[0-9a-f.]+$/i.test(s)) {
+      cardPop('err', '<div class="kind">読み取れませんでした。<br>もう一度かざしてください</div><div class="sub">（読み取った内容：' + (shown || '空') + '）</div>', 8000);
+    } else {
+      cardPop('err', '<div class="kind">職員カードのQRコードではありません</div><div class="sub">（読み取った内容：' + shown + '）</div>', 8000);
+    }
+  }
 
   function cardPop(cls, html, ms) {
     closeCardPop();
@@ -308,6 +357,9 @@
     cardPop('', '<div class="sub">読み取っています…</div>', 15000);
     try {
       const r = await kintaiApi('kioskCardCheck', { key, card: code });
+      // 修正4：返事を待つあいだに次の人がかざしていたら、この返事（前の人の分）は使わない
+      if (seq !== scanSeq) return;
+      if (no && r.name && roster) roster[no] = r.name;
       const d = cardPop(r.suggested === '退勤' ? 'out' : 'in',
         '<div class="name">' + esc(r.name) + ' さん</div>' +
         '<div class="sub">' + esc(r.last || 'まだ打刻はありません') + '</div>' +
@@ -315,11 +367,12 @@
         '<div class="bigbtns">' +
         '<button class="b-in' + (r.suggested === '出勤' ? ' primary' : '') + '" id="cardin">出勤</button>' +
         '<button class="b-out' + (r.suggested === '退勤' ? ' primary' : '') + '" id="cardout">退勤</button></div>' +
-        '<button class="cancel" id="cardcancel">キャンセル</button>', 30000);
-      d.querySelector('#cardin').onclick = () => cardPunch(code, '出勤');
-      d.querySelector('#cardout').onclick = () => cardPunch(code, '退勤');
-      d.querySelector('#cardcancel').onclick = closeCardPop;
+        '<button class="cancel" id="cardcancel">キャンセル</button>', CARD_SHOW_MS);
+      d.querySelector('#cardin').onclick = () => { scanSeq++; cardPunch(code, '出勤'); };
+      d.querySelector('#cardout').onclick = () => { scanSeq++; cardPunch(code, '退勤'); };
+      d.querySelector('#cardcancel').onclick = () => { scanSeq++; closeCardPop(); };
     } catch (e) {
+      if (seq !== scanSeq) return;
       cardPop('err', '<div class="kind">' + esc(e.message) + '</div>', 8000);
     }
   }
@@ -332,18 +385,21 @@
     box.classList.add(s === '退勤' ? 'out' : 'in');
     d.querySelector('#cardin').classList.toggle('primary', s !== '退勤');
     d.querySelector('#cardout').classList.toggle('primary', s === '退勤');
-    if (last) $('cardlast').textContent = last;
+    // 修正5：画面全体から探すと、別の画面に替わっていたときに英語のエラーになるため、この画面の中だけで探す
+    const l = d.querySelector('#cardlast');
+    if (last && l) l.textContent = last;
   }
 
   function cardScanFast(code, name, seq, no) {
     const d = cardPop('',
-      '<div class="name">' + esc(name) + ' さん</div>' +
+      '<div class="name" id="cardname">' + esc(name) + ' さん</div>' +
+      '<div class="msg warn hidden" id="cardnamechk"></div>' +
       '<div class="sub" id="cardlast">前回の打刻を確認しています…</div>' +
       '<div class="ask">押してください</div>' +
       '<div class="bigbtns">' +
       '<button class="b-in" id="cardin">出勤</button>' +
       '<button class="b-out" id="cardout">退勤</button></div>' +
-      '<button class="cancel" id="cardcancel">キャンセル</button>', 30000);
+      '<button class="cancel" id="cardcancel">キャンセル</button>', CARD_SHOW_MS);
     d.querySelector('#cardin').onclick = () => { scanSeq++; cardPunch(code, '出勤'); };
     d.querySelector('#cardout').onclick = () => { scanSeq++; cardPunch(code, '退勤'); };
     d.querySelector('#cardcancel').onclick = () => { scanSeq++; closeCardPop(); };
@@ -353,19 +409,31 @@
       applySuggest(d, st ? st.s : '出勤', st ? st.last : '');
     }
     kintaiApi('kioskCardCheck', { key, card: code }).then(r => {
-      if (seq !== scanSeq || !$('cardpop')) return;
+      if (seq !== scanSeq || $('cardpop') !== d) return;
       applySuggest(d, r.suggested, r.last || 'まだ打刻はありません');
+      // 修正7：タブレットの名簿の名前とサーバーの名前が違う（職員マスタの直後の変更など）→ サーバーの名前に差し替えて知らせる
+      const nm = x => String(x || '').replace(/[\s　]/g, '');
+      if (r.name && nm(r.name) !== nm(name)) {
+        if (roster && no) roster[no] = r.name;
+        d.querySelector('#cardname').textContent = r.name + ' さん';
+        const chk = d.querySelector('#cardnamechk');
+        chk.textContent = '名前を確かめてください（名前を新しくしました）';
+        chk.classList.remove('hidden');
+      }
     }).catch(e => {
       // 再発行済みのカードなど：ボタンを押す前なら、エラーに差し替える
-      if (seq !== scanSeq || !$('cardpop')) return;
+      if (seq !== scanSeq || $('cardpop') !== d) return;
       cardPop('err', '<div class="kind">' + esc(e.message) + '</div>', 8000);
     });
   }
 
   async function cardPunch(code, type, reason, confirmed) {
+    const seq = scanSeq;   // 記録中に次の人がかざしたら、この人の確認・完了の画面で次の人の画面を上書きしない（修正4と同じ考え方）
     cardPop('', '<div class="sub">記録しています…</div>', 15000);
     try {
       const r = await kintaiApi('kioskCard', { key, card: code, type, reason: reason || '', confirm: !!confirmed });
+      const mine = seq === scanSeq;
+      if (!mine && (r.needConfirm || r.needReason)) return;   // まだ記録していない（確認待ち）。次の人に確認の画面を見せない
       if (r.needConfirm) {
         closeCardPop();
         if (confirm(r.message)) await cardPunch(code, type, reason, true);
@@ -389,6 +457,7 @@
         const n = new Date();
         punchState[cardNoLocal(code)] = { s: r.type === '出勤' ? '退勤' : '出勤', last: `前回：${r.type} ${n.getMonth() + 1}/${n.getDate()} ${r.time}` };
       }
+      if (!mine) return;   // 記録は済んでいる。完了の画面は、次の人の読み取りが始まっているので出さない
       const cls = r.type === '退勤' ? 'out' : 'in';
       const d = cardPop(cls,
         '<div class="kind">' + esc(r.type) + ' ' + esc(r.time) + '</div><div class="who">' + esc(r.name) + ' さん</div>' +
@@ -399,15 +468,19 @@
       const u = d.querySelector('#cardundo');
       if (u) u.onclick = async () => {
         u.disabled = true;
+        const useq = scanSeq;
         try {
           const x = await kintaiApi('kioskUndo', { key, card: code, id: r.id });
           if (punchState) delete punchState[cardNoLocal(code)];   // 取り消したら、次は裏の確認の結果で色を付ける
+          if (useq !== scanSeq) return;
           cardPop('err', '<div class="kind">' + esc(x.message) + '</div><div class="who">' + esc(x.name) + ' さん</div>', 5000);
         } catch (e) {
+          if (useq !== scanSeq) return;
           cardPop('err', '<div class="kind">' + esc(e.message) + '</div>', 6000);
         }
       };
     } catch (e) {
+      if (seq !== scanSeq) return;
       cardPop('err', '<div class="kind">' + esc(e.message) + '</div>', 8000);
     }
   }
