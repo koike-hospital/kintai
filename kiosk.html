@@ -261,11 +261,22 @@
   //  ・文字を捨てるまでの間を0.12秒→1秒、読み終わりの判定を0.2秒→0.5秒に延ばし、「K1.」から始まる部分だけを使う（修正3）
   const CARD_GAP_MS = 1000, CARD_END_MS = 500;
   const CARD_SHOW_MS = 15000;   // 修正6：名前とボタンを出しておく時間（30秒→15秒）
-  let cardBuf = '', cardLast = 0, cardTimer = null, popTimer = null;
+  // 2026-12-18 追加：カードの文字が最後（署名の12文字）までそろったら、Enter や0.5秒の途切れを待たずにすぐ読み終わりとする
+  //  （Enter を送らない設定のリーダーで、名前が出るまで0.5秒かかっていたため）。
+  //  そのすぐあとに続けて届く文字（リーダーが付ける Enter など）は、同じカードの残りとして0.3秒間は無視する
+  const CARD_TAIL_MS = 300;
+  const CARD_FULL = /K1\.\d+\.\d+\.[0-9a-f]{12}$/i;
+  let cardBuf = '', cardLast = 0, cardTimer = null, popTimer = null, cardTail = false;
   document.addEventListener('keydown', e => {
     const tag = (document.activeElement && document.activeElement.tagName) || '';
     if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
     const now = Date.now();
+    if (cardTail && now - cardLast < CARD_TAIL_MS) {
+      cardLast = now;
+      if (e.key === 'Enter') e.preventDefault();
+      return;
+    }
+    cardTail = false;
     if (now - cardLast > CARD_GAP_MS) cardBuf = '';
     cardLast = now;
     clearTimeout(cardTimer);
@@ -279,6 +290,13 @@
     if (e.key.length === 1) {
       if (!cardBuf) cardStart();
       cardBuf += e.key;
+      if (CARD_FULL.test(cardBuf.normalize('NFKC').replace(/[。｡．]/g, '.'))) {
+        const s = cardBuf;
+        cardBuf = '';
+        cardTail = true;
+        cardEnd(s);
+        return;
+      }
     }
     // Enter を送らない設定のリーダー向け：入力が途切れたら読み取り終わりとみなす
     cardTimer = setTimeout(() => { const s = cardBuf; cardBuf = ''; if (s) cardEnd(s); }, CARD_END_MS);
